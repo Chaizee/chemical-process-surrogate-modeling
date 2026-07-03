@@ -1,0 +1,9 @@
+pandas
+numpy
+scipy
+tqdm
+pythonnet
+torch
+optuna
+scikit-learn
+matplotlib
