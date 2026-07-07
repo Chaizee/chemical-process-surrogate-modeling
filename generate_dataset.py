@@ -1,98 +1,116 @@
 import os
 import sys
+
 import clr
 import pandas as pd
 from scipy.stats import qmc
 from tqdm import tqdm
 
-local = os.environ.get("LOCALAPPDATA", os.path.expanduser(r"~\AppData\Local"))
-dwsim_path = None
+ROOT = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH = os.path.join(ROOT, "model.dwxmz")
+OUTPUT_PATH = os.path.join(ROOT, "gfu_dataset.csv")
 
-for root, _, files in os.walk(os.path.join(local, "DWSIM")):
-    if "DWSIM.Automation.dll" in files:
-        dwsim_path = root
-        break
+COLUMN_TAGS = ("1-K-1", "1-K-2", "1-K-3")
+PRODUCT_STREAMS = (
+    ("3", "Propane", "pur_C3"),
+    ("9", "N-butane", "pur_C4"),
+    ("10", "N-pentane", "pur_C5"),
+)
 
-if dwsim_path is None:
-    for folder in os.listdir(local):
-        if "dwsim" not in folder.lower():
+LOWER_BOUNDS = [1.5, 1.0, 16.0, 1.5, 1.0, 12.0, 1.5, 1.0, 5.2]
+UPPER_BOUNDS = [3.5, 2.5, 24.0, 3.5, 2.5, 18.0, 4.0, 3.0, 7.8]
+N_SAMPLES = 300
+RANDOM_SEED = 42
+
+
+def locate_dwsim():
+    local = os.environ.get("LOCALAPPDATA", os.path.expanduser(r"~\AppData\Local"))
+    candidates = [os.path.join(local, "DWSIM")]
+    candidates.extend(
+        os.path.join(local, name)
+        for name in os.listdir(local)
+        if "dwsim" in name.lower()
+    )
+
+    for base in candidates:
+        if not os.path.isdir(base):
             continue
-        for root, _, files in os.walk(os.path.join(local, folder)):
+        for root, _, files in os.walk(base):
             if "DWSIM.Automation.dll" in files:
-                dwsim_path = root
-                break
-        if dwsim_path:
-            break
+                return root
+    return None
 
+
+if not os.path.exists(MODEL_PATH):
+    sys.exit(1)
+
+dwsim_path = locate_dwsim()
 if dwsim_path is None:
     sys.exit(1)
 
 os.environ["PATH"] = dwsim_path + os.pathsep + os.environ["PATH"]
 sys.path.append(dwsim_path)
 
-for dll in ("DWSIM.Interfaces", "DWSIM.SharedClasses", "DWSIM.Automation"):
-    clr.AddReference(os.path.join(dwsim_path, dll + ".dll"))
+for name in ("DWSIM.Interfaces", "DWSIM.SharedClasses", "DWSIM.Automation"):
+    clr.AddReference(os.path.join(dwsim_path, name + ".dll"))
 
 from DWSIM.Automation import Automation3
 
-here = os.path.dirname(os.path.abspath(__file__))
-sim = os.path.join(here, "model.dwxmz")
-if not os.path.exists(sim):
-    sys.exit(1)
+automation = Automation3()
+flowsheet = automation.LoadFlowsheet(MODEL_PATH)
+if hasattr(flowsheet, "SupressMessages"):
+    flowsheet.SupressMessages = True
 
-auto = Automation3()
-fs = auto.LoadFlowsheet(sim)
+columns = [flowsheet.GetFlowsheetSimulationObject(tag) for tag in COLUMN_TAGS]
+streams = [
+    (flowsheet.GetFlowsheetSimulationObject(tag), compound, label)
+    for tag, compound, label in PRODUCT_STREAMS
+]
 
-columns = ("1-K-1", "1-K-2", "1-K-3")
-products = (("3", "Propane"), ("9", "N-butane"), ("10", "N-pentane"))
-lo = [1.5, 1.0, 16.0, 1.5, 1.0, 12.0, 1.5, 1.0, 5.2]
-hi = [3.5, 2.5, 24.0, 3.5, 2.5, 18.0, 4.0, 3.0, 7.8]
-n = 300
+sampler = qmc.LatinHypercube(d=9, seed=RANDOM_SEED)
+points = qmc.scale(sampler.random(N_SAMPLES), LOWER_BOUNDS, UPPER_BOUNDS)
 
-samples = qmc.scale(qmc.LatinHypercube(d=9, seed=42).random(n), lo, hi)
-rows = []
-
-for x in tqdm(samples):
+dataset = []
+for point in tqdm(points):
     try:
-        for j, tag in enumerate(columns):
-            col = fs.GetFlowsheetSimulationObject(tag)
-            r, s, p = x[3 * j], x[3 * j + 1], x[3 * j + 2]
-            col.SetPropertyValue("Condenser_Specification_Value", float(r))
-            col.SetPropertyValue("Reboiler_Specification_Value", float(s))
-            col.SetPropertyValue("PROP_DC_0", float(p) * 1e5)
-            col.SetPropertyValue("PROP_DC_1", float(p) * 1e5 + 5e4)
+        for index, column in enumerate(columns):
+            reflux = point[3 * index]
+            spec = point[3 * index + 1]
+            pressure = point[3 * index + 2]
 
-        auto.CalculateFlowsheet2(fs)
-        if not fs.Solved:
+            column.SetPropertyValue("Condenser_Specification_Value", float(reflux))
+            column.SetPropertyValue("Reboiler_Specification_Value", float(spec))
+            column.SetPropertyValue("PROP_DC_0", float(pressure) * 1e5)
+            column.SetPropertyValue("PROP_DC_1", float(pressure) * 1e5 + 5e4)
+
+        automation.CalculateFlowsheet2(flowsheet)
+        if not flowsheet.Solved:
             continue
 
-        heats = []
-        for tag in columns:
-            col = fs.GetFlowsheetSimulationObject(tag)
-            if not col.Calculated or col.GetAsObject().ErrorMessage:
-                heats = None
+        heat_duties = []
+        for column in columns:
+            if not column.Calculated or column.GetAsObject().ErrorMessage:
+                heat_duties = None
                 break
-            heats.append(float(col.GetPropertyValue("PROP_DC_5")))
-            heats.append(abs(float(col.GetPropertyValue("PROP_DC_6"))))
-
-        if heats is None:
+            heat_duties.append(float(column.GetPropertyValue("PROP_DC_5")))
+            heat_duties.append(abs(float(column.GetPropertyValue("PROP_DC_6"))))
+        if heat_duties is None:
             continue
 
-        pur = []
-        for tag, comp in products:
-            stream = fs.GetFlowsheetSimulationObject(tag).GetAsObject()
-            pur.append(float(stream.Phases[0].Compounds[comp].MoleFraction))
+        record = {
+            "R1": point[0], "S1": point[1], "P1": point[2],
+            "R2": point[3], "S2": point[4], "P2": point[5],
+            "R3": point[6], "S3": point[7], "P3": point[8],
+            "Q_cond1": heat_duties[0], "Q_rebo1": heat_duties[1],
+            "Q_cond2": heat_duties[2], "Q_rebo2": heat_duties[3],
+            "Q_cond3": heat_duties[4], "Q_rebo3": heat_duties[5],
+        }
+        for stream, compound, label in streams:
+            material = stream.GetAsObject()
+            record[label] = float(material.Phases[0].Compounds[compound].MoleFraction)
 
-        rows.append({
-            "R1": x[0], "S1": x[1], "P1": x[2],
-            "R2": x[3], "S2": x[4], "P2": x[5],
-            "R3": x[6], "S3": x[7], "P3": x[8],
-            "pur_C3": pur[0], "pur_C4": pur[1], "pur_C5": pur[2],
-            "Q_cond1": heats[0], "Q_rebo1": heats[1],
-            "Q_cond2": heats[2], "Q_rebo2": heats[3],
-            "Q_cond3": heats[4], "Q_rebo3": heats[5],
-        })
+        dataset.append(record)
     except Exception:
-        pass
+        continue
 
-pd.DataFrame(rows).to_csv(os.path.join(here, "gfu_dataset.csv"), index=False)
+pd.DataFrame(dataset).to_csv(OUTPUT_PATH, index=False)
